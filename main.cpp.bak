@@ -1,0 +1,753 @@
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/opencv.hpp>
+#include <opencv2/highgui.hpp>
+#include <opencv2/core/core.hpp>
+#include <opencv2/imgproc/imgproc_c.h>
+#include <opencv2/dnn.hpp>
+#include <iostream>
+#include <onnxruntime_cxx_api.h>
+#include <assert.h>
+#include <vector>
+#include <fstream>
+
+using namespace cv; // 当定义这一行后，cv::imread可以直接写成imread
+using namespace std;
+using namespace Ort;
+using namespace cv::dnn;
+
+String labels_txt_file = "";
+vector<String> readClassNames(); // string对象作为vector对象
+
+// 图像处理  标准化处理
+void PreProcess(const Mat &image, Mat &image_blob)
+{
+    Mat input;
+    image.copyTo(input);
+
+    // 数据处理 标准化
+    std::vector<Mat> channels, channel_p;
+    split(input, channels);
+    Mat R, G, B;
+    B = channels.at(0);
+    G = channels.at(1);
+    R = channels.at(2);
+
+    B = (B / 255. - 0.406) / 0.225;
+    G = (G / 255. - 0.456) / 0.224;
+    R = (R / 255. - 0.485) / 0.229;
+
+    channel_p.push_back(R);
+    channel_p.push_back(G);
+    channel_p.push_back(B);
+
+    Mat outt;
+    merge(channel_p, outt);
+    image_blob = outt;
+}
+
+// 读取txt文件
+std::vector<String> readClassNames()
+{
+    std::vector<String> classNames;
+
+    std::ifstream fp(labels_txt_file);
+    if (!fp.is_open())
+    {
+        printf("could not open file...\n");
+        exit(-1);
+    }
+    std::string name;
+    while (!fp.eof())
+    {
+        std::getline(fp, name);
+        if (name.length())
+            classNames.push_back(name);
+    }
+    fp.close();
+    return classNames;
+}
+
+void sigmoid(Mat *out, int length)
+{
+    float *pdata = (float *)(out->data);
+    int i = 0;
+    for (i = 0; i < length; i++)
+    {
+        pdata[i] = 1.0 / (1 + expf(-pdata[i]));
+    }
+}
+
+static inline float sigmoid_x(float x)
+{
+    return static_cast<float>(1.f / (1.f + exp(-x)));
+}
+int main_onnxruntime()
+{
+
+    std::cout << "-----------------------------------------------" << std::endl;
+
+    std::vector<std::string> labels = {"person"};
+
+    const char *model_path = "/home/haoshuai/code/onnx_runtime_deo/ALL_facedet.onnx";
+
+    Ort::SessionOptions session_options;
+    Ort::Env env = Ort::Env(ORT_LOGGING_LEVEL_ERROR, "yolov8-onnx");
+
+    session_options.SetGraphOptimizationLevel(ORT_ENABLE_BASIC);
+    session_options.SetIntraOpNumThreads(1);
+    // OrtSessionOptionsAppendExecutionProvider_CPU(session_options, 0);
+    Ort::Session session_(env, model_path, session_options);
+
+    std::vector<std::string> input_node_names;
+    std::vector<std::string> output_node_names;
+
+    size_t numInputNodes = session_.GetInputCount();
+    size_t numOutputNodes = session_.GetOutputCount();
+    Ort::AllocatorWithDefaultOptions allocator;
+    input_node_names.reserve(numInputNodes);
+
+    int input_w = 0;
+    int input_h = 0;
+    for (int i = 0; i < numInputNodes; i++)
+    {
+        auto input_name = session_.GetInputNameAllocated(i, allocator);
+        input_node_names.push_back(input_name.get());
+        Ort::TypeInfo input_type_info = session_.GetInputTypeInfo(i);
+        auto input_tensor_info = input_type_info.GetTensorTypeAndShapeInfo();
+        auto input_dims = input_tensor_info.GetShape();
+        input_w = input_dims[3];
+        input_h = input_dims[2];
+        std::cout << "input format: NxCxHxW = " << input_dims[0] << "x" << input_dims[1] << "x" << input_dims[2] << "x" << input_dims[3] << std::endl;
+    }
+
+    int output_h = 0;
+    int output_w = 0;
+    Ort::TypeInfo output_type_info = session_.GetOutputTypeInfo(0);
+    auto output_tensor_info = output_type_info.GetTensorTypeAndShapeInfo();
+    auto output_dims = output_tensor_info.GetShape();
+    output_h = output_dims[1]; // 25200
+    output_w = output_dims[2]; // 16
+    std::cout << "output format : HxW = " << output_dims[1] << "x" << output_dims[2] << std::endl;
+    for (int i = 0; i < numOutputNodes; i++)
+    {
+        auto out_name = session_.GetOutputNameAllocated(i, allocator);
+        output_node_names.push_back(out_name.get());
+    }
+    std::cout << "input: " << input_node_names[0] << " output: " << output_node_names[0] << std::endl;
+
+    std::cout << "-----------------------------------------------" << std::endl;
+
+    cv::Mat frame = cv::imread("/home/haoshuai/code/onnx_runtime_deo/output.jpg");
+    int ih = frame.rows;
+    int iw = frame.cols;
+    // int64 start = cv::getTickCount();
+
+    float x_factor = frame.cols / static_cast<float>(input_w);
+    float y_factor = frame.rows / static_cast<float>(input_h);
+
+    float ratioh = (float)frame.rows / (float)input_h;
+    float ratiow = (float)frame.cols / (float)input_w;
+    printf("pre out %fx%f\n", ratioh, ratiow);
+
+    cv::Mat blob = cv::dnn::blobFromImage(frame, 1 / 255.0,
+                                          cv::Size(input_w, input_h),
+                                          cv::Scalar(0, 0, 0), true, false);
+
+    size_t tpixels = input_h * input_w * 3;
+    std::array<int64_t, 4> input_shape_info{1, 3, input_h, input_w};
+
+    // set input data and inference
+    auto allocator_info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator,
+                                                     OrtMemTypeCPU);
+    Ort::Value input_tensor_ = Ort::Value::CreateTensor<float>(allocator_info,
+                                                               blob.ptr<float>(),
+                                                               tpixels,
+                                                               input_shape_info.data(),
+                                                               input_shape_info.size());
+
+    const std::array<const char *, 1> inputNames = {input_node_names[0].c_str()};
+    const std::array<const char *, 1> outNames = {output_node_names[0].c_str()};
+
+    std::vector<Ort::Value> ort_outputs;
+    try
+    {
+        ort_outputs = session_.Run(Ort::RunOptions{nullptr}, inputNames.data(), &input_tensor_, 1, outNames.data(), outNames.size());
+    }
+    catch (std::exception e)
+    {
+        std::cout << e.what() << std::endl;
+    }
+
+    // output data
+    const float *out_data = ort_outputs[0].GetTensorMutableData<float>();
+
+    printf("float size %ld\n", sizeof(float));
+    // cv::Mat dout(output_h, output_w, CV_32F, (float *)out_data);
+    // cv::Mat det_output = dout.t(); // 25200x16
+
+    const float anchors[3][6] = {
+        {10, 13, 16, 30, 33, 23},
+        {30, 61, 62, 45, 59, 119},
+        {116, 90, 156, 198, 373, 326},
+    };
+
+    const float stride[3] = {8.0, 16.0, 32.0};
+
+    /////generate proposals
+    vector<float> confidences;
+    vector<Rect> boxes;
+    vector<vector<int>> landmarks;
+
+    int n = 0, q = 0, i = 0, j = 0, nout = 16, row_ind = 0, k = 0; /// xmin,ymin,xamx,ymax,box_score,x1,y1, ... ,x5,y5,face_score
+    for (n = 0; n < 3; n++)                                        // stride                                  /// 特征图尺度
+    {
+        int num_grid_x = (int)(input_w / stride[n]);
+        int num_grid_y = (int)(input_h / stride[n]);
+        // printf("anchor box, %dx%d ", num_grid_x, num_grid_y);
+        // printf("\n");
+        for (q = 0; q < 3; q++) /// anchor
+        {
+
+            const float anchor_w = anchors[n][q * 2];
+            const float anchor_h = anchors[n][q * 2 + 1];
+
+            for (i = 0; i < num_grid_y; i++) // h
+            {
+                for (j = 0; j < num_grid_x; j++) // w
+                {
+                    float *pdata = (float *)out_data + row_ind * nout;
+
+                    float box_score = pdata[4];
+                    float face_score = pdata[15];
+
+                    float final_score = box_score * face_score;
+                    if (box_score > 0.8 && face_score > 0.8)
+                    {
+
+                        // if (face_score > this->confThreshold)
+                        //{
+                        float cx = (sigmoid_x(pdata[0]) * 2.f - 0.5f + j) * stride[n]; /// cx
+                        float cy = (sigmoid_x(pdata[1]) * 2.f - 0.5f + i) * stride[n]; /// cy
+                        float w = powf(sigmoid_x(pdata[2]) * 2.f, 2.f) * anchor_w;     /// w
+                        float h = powf(sigmoid_x(pdata[3]) * 2.f, 2.f) * anchor_h;     /// h
+
+                        int left = (cx - 0.5 * w) * ratiow;
+                        int top = (cy - 0.5 * h) * ratioh;
+
+                        confidences.push_back(face_score);
+                        boxes.push_back(Rect(left, top, (int)(w * ratiow), (int)(h * ratioh)));
+                        vector<int> landmark(10);
+                        for (k = 5; k < 15; k += 2)
+                        {
+                            const int ind = k - 5;
+                            landmark[ind] = (int)(pdata[k] * anchor_w + j * stride[n]) * ratiow;
+                            landmark[ind + 1] = (int)(pdata[k + 1] * anchor_h + i * stride[n]) * ratioh;
+                        }
+                        landmarks.push_back(landmark);
+                        //}
+                    }
+                    row_ind++;
+                }
+            }
+        }
+    }
+    // printf("\nout index %d\n",row_ind);
+    // Perform non maximum suppression to eliminate redundant overlapping boxes with
+    // lower confidences
+    vector<int> indices;
+    NMSBoxes(boxes, confidences, 0.8, 0.45, indices);
+
+    printf("face: %ld", indices.size());
+
+    for (size_t i = 0; i < indices.size(); ++i)
+    {
+        int idx = indices[i];
+        Rect box = boxes[idx];
+        cv::rectangle(frame, box, {0, 0, 255}, 4);
+
+        // std::cout << "box: "
+        // printf("box=> %f:[%dx%d,%dx%d]\n", confidences[idx],box.x, box.y,box.width,box.height);
+        // printf("kps %ld", landmarks.size());
+        for (size_t j = 0; j < landmarks.size(); j++)
+        {
+
+            // printf("face kps %ld %dx%d\n", j, landmarks[j][0], landmarks[j][1]);
+        }
+
+        // this->drawPred(confidences[idx], box.x, box.y,
+        // 	box.x + box.width, box.y + box.height, frame, landmarks[idx]);
+    }
+    cv::imwrite("out_runtime.jpg", frame);
+    session_options.release();
+    session_.release();
+    return 0;
+}
+
+int main_opencv()
+{
+
+    std::cout << "-----------------------------------------------" << std::endl;
+
+    std::vector<std::string> labels = {"person"};
+
+    const char *model_path = "/home/haoshuai/code/onnx_runtime_deo/ALL_facedet.onnx";
+
+    cv::dnn::Net net;
+    net = cv::dnn::readNet(model_path);
+
+    std::cout << "-----------------------------------------------" << std::endl;
+
+    int input_w = 640;
+    int input_h = 640;
+    int output_h = 25200;
+    int output_w = 16;
+
+    cv::Mat frame = cv::imread("/home/haoshuai/code/onnx_runtime_deo/output.jpg");
+
+    float x_factor = frame.cols / static_cast<float>(input_w);
+    float y_factor = frame.rows / static_cast<float>(input_h);
+    cv::Mat blob = cv::dnn::blobFromImage(frame, 1.0 / 255.0,
+                                          cv::Size(input_w, input_h),
+                                          cv::Scalar(0, 0, 0), true, false);
+
+    net.setInput(blob);
+    vector<Mat> outs;
+    net.forward(outs, net.getUnconnectedOutLayersNames());
+
+    printf("out sharp %dx%d\n", outs[0].rows, outs[0].cols);
+
+    const float anchors[3][6] = {
+        {10, 13, 16, 30, 33, 23},
+        {30, 61, 62, 45, 59, 119},
+        {116, 90, 156, 198, 373, 326},
+
+    };
+    const float stride[3] = {8.0, 16.0, 32.0};
+
+    /////generate proposals
+    vector<float> confidences;
+    vector<Rect> boxes;
+    vector<vector<int>> landmarks;
+    float ratioh = (float)frame.rows / input_h, ratiow = (float)frame.cols / input_w;
+    int n = 0, q = 0, i = 0, j = 0, nout = 16, row_ind = 0, k = 0; /// xmin,ymin,xamx,ymax,box_score,x1,y1, ... ,x5,y5,face_score
+    for (n = 0; n < 3; n++)                                        /// 特征图尺度
+    {
+        int num_grid_x = (int)(input_w / stride[n]);
+        int num_grid_y = (int)(input_h / stride[n]);
+        for (q = 0; q < 3; q++) /// anchor
+        {
+            const float anchor_w = anchors[n][q * 2];
+            const float anchor_h = anchors[n][q * 2 + 1];
+            for (i = 0; i < num_grid_y; i++)
+            {
+                for (j = 0; j < num_grid_x; j++)
+                {
+                    float *pdata = (float *)outs[0].data + row_ind * nout;
+                    float box_score = sigmoid_x(pdata[4]);
+                    if (box_score > 0.65)
+                    {
+                        float face_score = sigmoid_x(pdata[15]);
+                        // if (face_score > this->confThreshold)
+                        //{
+                        float cx = (sigmoid_x(pdata[0]) * 2.f - 0.5f + j) * stride[n]; /// cx
+                        float cy = (sigmoid_x(pdata[1]) * 2.f - 0.5f + i) * stride[n]; /// cy
+                        float w = powf(sigmoid_x(pdata[2]) * 2.f, 2.f) * anchor_w;     /// w
+                        float h = powf(sigmoid_x(pdata[3]) * 2.f, 2.f) * anchor_h;     /// h
+
+                        int left = (cx - 0.5 * w) * ratiow;
+                        int top = (cy - 0.5 * h) * ratioh;
+
+                        confidences.push_back(face_score);
+                        boxes.push_back(Rect(left, top, (int)(w * ratiow), (int)(h * ratioh)));
+                        vector<int> landmark(10);
+                        for (k = 5; k < 15; k += 2)
+                        {
+                            const int ind = k - 5;
+                            landmark[ind] = (int)(pdata[k] * anchor_w + j * stride[n]) * ratiow;
+                            landmark[ind + 1] = (int)(pdata[k + 1] * anchor_h + i * stride[n]) * ratioh;
+                        }
+                        landmarks.push_back(landmark);
+                        //}
+                    }
+                    row_ind++;
+                }
+            }
+        }
+    }
+
+    // Perform non maximum suppression to eliminate redundant overlapping boxes with
+    // lower confidences
+    vector<int> indices;
+    NMSBoxes(boxes, confidences, 0.65, 0.45, indices);
+
+    printf("face: %ld", indices.size());
+    for (size_t i = 0; i < indices.size(); ++i)
+    {
+        int idx = indices[i];
+        Rect box = boxes[idx];
+        cv::rectangle(frame, box, {0, 255, 0}, 4);
+
+        // std::cout << "box: "
+        // printf("box=> %f:[%dx%d,%dx%d]\n", confidences[idx],box.x, box.y,box.width,box.height);
+        // printf("kps %ld", landmarks.size());
+        for (size_t j = 0; j < landmarks.size(); j++)
+        {
+
+            // printf("face kps %ld %dx%d\n", j, landmarks[j][0], landmarks[j][1]);
+        }
+
+        // this->drawPred(confidences[idx], box.x, box.y,
+        // 	box.x + box.width, box.y + box.height, frame, landmarks[idx]);
+    }
+    cv::imwrite("out.jpg", frame);
+    // session_options.release();
+    // session_.release();
+    return 0;
+}
+
+template <typename T>
+int BlobFromImage(cv::Mat &iImg, T &iBlob)
+{
+    int channels = iImg.channels();
+    int imgHeight = iImg.rows;
+    int imgWidth = iImg.cols;
+
+    for (int c = 0; c < channels; c++)
+    {
+        for (int h = 0; h < imgHeight; h++)
+        {
+            for (int w = 0; w < imgWidth; w++)
+            {
+                iBlob[c * imgWidth * imgHeight + h * imgWidth + w] = typename std::remove_pointer<T>::type(
+                    (iImg.at<cv::Vec3b>(h, w)[c]) / 255.0f);
+            }
+        }
+    }
+    return 0;
+}
+
+int PreProcess(cv::Mat &iImg, std::vector<int> iImgSize, cv::Mat &oImg, float &resizeScales)
+{
+    if (iImg.channels() == 3)
+    {
+        oImg = iImg.clone();
+        cv::cvtColor(oImg, oImg, cv::COLOR_BGR2RGB);
+    }
+    else
+    {
+        cv::cvtColor(iImg, oImg, cv::COLOR_GRAY2RGB);
+    }
+    if (iImg.cols >= iImg.rows)
+    {
+        resizeScales = iImg.cols / (float)iImgSize.at(0);
+        cv::resize(oImg, oImg, cv::Size(iImgSize.at(0), int(iImg.rows / resizeScales)));
+    }
+    else
+    {
+        resizeScales = iImg.rows / (float)iImgSize.at(0);
+        cv::resize(oImg, oImg, cv::Size(int(iImg.cols / resizeScales), iImgSize.at(1)));
+    }
+    cv::Mat tempImg = cv::Mat::zeros(iImgSize.at(0), iImgSize.at(1), CV_8UC3);
+    oImg.copyTo(tempImg(cv::Rect(0, 0, oImg.cols, oImg.rows)));
+    oImg = tempImg;
+    return 0;
+}
+
+int WarmUpSession(std::vector<int> imgSize, float &resizeScales, Ort::Env env,
+                  Ort::Session *session,
+                  Ort::RunOptions options,
+                  std::vector<const char *> inputNodeNames,
+                  std::vector<const char *> outputNodeNames)
+{
+
+    cv::Mat iImg = cv::Mat(cv::Size(imgSize.at(0), imgSize.at(1)), CV_8UC3);
+    cv::Mat processedImg;
+    PreProcess(iImg, imgSize, processedImg, resizeScales);
+
+    float *blob = new float[iImg.total() * 3];
+    BlobFromImage(processedImg, blob);
+    std::vector<int64_t> YOLO_input_node_dims = {1, 3, imgSize.at(0), imgSize.at(1)};
+    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
+        Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU), blob, 3 * imgSize.at(0) * imgSize.at(1),
+        YOLO_input_node_dims.data(), YOLO_input_node_dims.size());
+    auto output_tensors = session->Run(options, inputNodeNames.data(), &input_tensor, 1, outputNodeNames.data(),
+                                       outputNodeNames.size());
+    delete[] blob;
+
+    return 0;
+}
+int RunSession(cv::Mat &iImg, std::vector<int> imgSize, float &resizeScales, Ort::Env env,
+               Ort::Session *session,
+               Ort::RunOptions options,
+               std::vector<const char *> inputNodeNames,
+               std::vector<const char *> outputNodeNames)
+{
+    cv::Mat processedImg;
+
+    PreProcess(iImg, imgSize, processedImg, resizeScales);
+
+    float *blob = new float[processedImg.total() * 3];
+    BlobFromImage(processedImg, blob);
+    std::vector<int64_t> inputNodeDims = {1, 3, imgSize.at(0), imgSize.at(1)};
+
+    Ort::Value inputTensor = Ort::Value::CreateTensor<typename std::remove_pointer<float>::type>(
+        Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU), blob, 3 * imgSize.at(0) * imgSize.at(1),
+        inputNodeDims.data(), inputNodeDims.size());
+    auto outputTensor = session->Run(options, inputNodeNames.data(), &inputTensor, 1, outputNodeNames.data(),
+                                     outputNodeNames.size());
+
+    Ort::TypeInfo typeInfo = outputTensor.front().GetTypeInfo();
+    auto tensor_info = typeInfo.GetTensorTypeAndShapeInfo();
+    std::vector<int64_t> outputNodeDims = tensor_info.GetShape();
+    auto output = outputTensor.front().GetTensorMutableData<typename std::remove_pointer<N>::type>();
+    delete[] blob;
+
+
+
+    // TensorProcess(starttime_1, iImg, blob, inputNodeDims, oResult);
+}
+int CreateSession(const char *modelPath,
+                  std::vector<const char *> &inputNodeNames,
+                  std::vector<const char *> &outputNodeNames,
+                  Ort::Env &env,
+                  Ort::Session *&session,
+                  Ort::RunOptions &options)
+{
+
+    try
+    {
+        env = Ort::Env(ORT_LOGGING_LEVEL_WARNING, "Yolo");
+        Ort::SessionOptions sessionOption;
+
+        sessionOption.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        sessionOption.SetIntraOpNumThreads(1);
+        sessionOption.SetLogSeverityLevel(3);
+
+        session = new Ort::Session(env, modelPath, sessionOption);
+        Ort::AllocatorWithDefaultOptions allocator;
+        size_t inputNodesNum = session->GetInputCount();
+        for (size_t i = 0; i < inputNodesNum; i++)
+        {
+            Ort::AllocatedStringPtr input_node_name = session->GetInputNameAllocated(i, allocator);
+            char *temp_buf = new char[50];
+            strcpy(temp_buf, input_node_name.get());
+            inputNodeNames.push_back(temp_buf);
+        }
+        size_t OutputNodesNum = session->GetOutputCount();
+        for (size_t i = 0; i < OutputNodesNum; i++)
+        {
+            Ort::AllocatedStringPtr output_node_name = session->GetOutputNameAllocated(i, allocator);
+            char *temp_buf = new char[10];
+            strcpy(temp_buf, output_node_name.get());
+            outputNodeNames.push_back(temp_buf);
+        }
+        options = Ort::RunOptions{nullptr};
+// int WarmUpSession(std::vector<int> imgSize, float &resizeScales, Ort::Env env,
+//                   Ort::Session *session,
+//                   Ort::RunOptions options,
+//                   std::vector<const char *> inputNodeNames,
+//                   std::vector<const char *> outputNodeNames)
+        std::vector<int> imgSize = {640,640};
+        float resizeScales;
+        WarmUpSession(imgSize, resizeScales, env,session,options,inputNodeNames,outputNodeNames);
+        return 0;
+    }
+    catch (const std::exception &e)
+    {
+        const char *str1 = "[YOLO_V8]:";
+        const char *str2 = e.what();
+        std::string result = std::string(str1) + std::string(str2);
+        char *merged = new char[result.length() + 1];
+        std::strcpy(merged, result.c_str());
+        std::cout << merged << std::endl;
+        delete[] merged;
+        return -1;
+    }
+}
+
+int run_onnxruntime(std::string modelPath)
+{
+    auto env = Ort::Env(ORT_LOGGING_LEVEL_WARNING, "Yolo");
+    Ort::SessionOptions sessionOption;
+    sessionOption.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+    sessionOption.SetIntraOpNumThreads(1);
+    sessionOption.SetLogSeverityLevel(3);
+    const char *model_path = modelPath.c_str();
+
+    std::vector<const char *> inputNodeNames;
+    std::vector<const char *> outputNodeNames;
+
+    auto session = new Ort::Session(env, model_path, sessionOption);
+    Ort::AllocatorWithDefaultOptions allocator;
+    size_t inputNodesNum = session->GetInputCount();
+    for (size_t i = 0; i < inputNodesNum; i++)
+    {
+        Ort::AllocatedStringPtr input_node_name = session->GetInputNameAllocated(i, allocator);
+        char *temp_buf = new char[50];
+        strcpy(temp_buf, input_node_name.get());
+        inputNodeNames.push_back(temp_buf);
+    }
+    size_t OutputNodesNum = session->GetOutputCount();
+    for (size_t i = 0; i < OutputNodesNum; i++)
+    {
+        Ort::AllocatedStringPtr output_node_name = session->GetOutputNameAllocated(i, allocator);
+        char *temp_buf = new char[10];
+        strcpy(temp_buf, output_node_name.get());
+        outputNodeNames.push_back(temp_buf);
+    }
+    auto options = Ort::RunOptions{nullptr};
+
+    std::vector<int> imgSize = {640, 640};
+    cv::Mat iImg = cv::Mat(cv::Size(imgSize.at(0), imgSize.at(1)), CV_8UC3);
+    cv::Mat processedImg;
+    cv::Mat oImg;
+    std::vector<int> iImgSize = imgSize;
+    float resizeScales; // letterbox scale
+    if (iImg.channels() == 3)
+    {
+        oImg = iImg.clone();
+        cv::cvtColor(oImg, oImg, cv::COLOR_BGR2RGB);
+    }
+    else
+    {
+        cv::cvtColor(iImg, oImg, cv::COLOR_GRAY2RGB);
+    }
+
+    if (iImg.cols >= iImg.rows)
+    {
+        resizeScales = iImg.cols / (float)iImgSize.at(0);
+        cv::resize(oImg, oImg, cv::Size(iImgSize.at(0), int(iImg.rows / resizeScales)));
+    }
+    else
+    {
+        resizeScales = iImg.rows / (float)iImgSize.at(0);
+        cv::resize(oImg, oImg, cv::Size(int(iImg.cols / resizeScales), iImgSize.at(1)));
+    }
+    cv::Mat tempImg = cv::Mat::zeros(iImgSize.at(0), iImgSize.at(1), CV_8UC3);
+    oImg.copyTo(tempImg(cv::Rect(0, 0, oImg.cols, oImg.rows)));
+    oImg = tempImg;
+
+    processedImg = oImg;
+
+    float *blob = new float[processedImg.total() * 3];
+    BlobFromImage(processedImg, blob);
+    std::vector<int64_t> inputNodeDims = {1, 3, imgSize.at(0), imgSize.at(1)};
+
+    Ort::Value inputTensor = Ort::Value::CreateTensor<typename std::remove_pointer<float>::type>(
+        Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU), blob, 3 * imgSize.at(0) * imgSize.at(1),
+        inputNodeDims.data(), inputNodeDims.size());
+
+    auto outputTensor = session->Run(options, inputNodeNames.data(), &inputTensor, 1, outputNodeNames.data(),
+                                     outputNodeNames.size());
+
+    Ort::TypeInfo typeInfo = outputTensor.front().GetTypeInfo();
+    auto tensor_info = typeInfo.GetTensorTypeAndShapeInfo();
+    std::vector<int64_t> outputNodeDims = tensor_info.GetShape();
+    auto output = outputTensor.front().GetTensorMutableData<typename std::remove_pointer<float>::type>();
+    delete[] blob;
+
+    //----------------------------------------
+
+    const float anchors[3][6] = {
+        {10, 13, 16, 30, 33, 23},
+        {30, 61, 62, 45, 59, 119},
+        {116, 90, 156, 198, 373, 326},
+    };
+
+    const float stride[3] = {8.0, 16.0, 32.0};
+
+    /////generate proposals
+    vector<float> confidences;
+    vector<Rect> boxes;
+    vector<vector<int>> landmarks;
+
+    int n = 0, q = 0, i = 0, j = 0, nout = 16, row_ind = 0, k = 0; /// xmin,ymin,xamx,ymax,box_score,x1,y1, ... ,x5,y5,face_score
+    for (n = 0; n < 3; n++)                                        // stride                                  /// 特征图尺度
+    {
+        int num_grid_x = (int)(input_w / stride[n]);
+        int num_grid_y = (int)(input_h / stride[n]);
+        // printf("anchor box, %dx%d ", num_grid_x, num_grid_y);
+        // printf("\n");
+        for (q = 0; q < 3; q++) /// anchor
+        {
+
+            const float anchor_w = anchors[n][q * 2];
+            const float anchor_h = anchors[n][q * 2 + 1];
+
+            for (i = 0; i < num_grid_y; i++) // h
+            {
+                for (j = 0; j < num_grid_x; j++) // w
+                {
+                    float *pdata = (float *)out_data + row_ind * nout;
+
+                    float box_score = pdata[4];
+                    float face_score = pdata[15];
+
+                    float final_score = box_score * face_score;
+                    if (box_score > 0.8 && face_score > 0.8)
+                    {
+
+                        // if (face_score > this->confThreshold)
+                        //{
+                        float cx = (sigmoid_x(pdata[0]) * 2.f - 0.5f + j) * stride[n]; /// cx
+                        float cy = (sigmoid_x(pdata[1]) * 2.f - 0.5f + i) * stride[n]; /// cy
+                        float w = powf(sigmoid_x(pdata[2]) * 2.f, 2.f) * anchor_w;     /// w
+                        float h = powf(sigmoid_x(pdata[3]) * 2.f, 2.f) * anchor_h;     /// h
+
+                        int left = (cx - 0.5 * w) * ratiow;
+                        int top = (cy - 0.5 * h) * ratioh;
+
+                        confidences.push_back(face_score);
+                        boxes.push_back(Rect(left, top, (int)(w * ratiow), (int)(h * ratioh)));
+                        vector<int> landmark(10);
+                        for (k = 5; k < 15; k += 2)
+                        {
+                            const int ind = k - 5;
+                            landmark[ind] = (int)(pdata[k] * anchor_w + j * stride[n]) * ratiow;
+                            landmark[ind + 1] = (int)(pdata[k + 1] * anchor_h + i * stride[n]) * ratioh;
+                        }
+                        landmarks.push_back(landmark);
+                        //}
+                    }
+                    row_ind++;
+                }
+            }
+        }
+    }
+    // printf("\nout index %d\n",row_ind);
+    // Perform non maximum suppression to eliminate redundant overlapping boxes with
+    // lower confidences
+    vector<int> indices;
+    NMSBoxes(boxes, confidences, 0.8, 0.45, indices);
+
+    printf("face: %ld", indices.size());
+
+    for (size_t i = 0; i < indices.size(); ++i)
+    {
+        int idx = indices[i];
+        Rect box = boxes[idx];
+        cv::rectangle(frame, box, {0, 0, 255}, 4);
+
+        // std::cout << "box: "
+        // printf("box=> %f:[%dx%d,%dx%d]\n", confidences[idx],box.x, box.y,box.width,box.height);
+        // printf("kps %ld", landmarks.size());
+        for (size_t j = 0; j < landmarks.size(); j++)
+        {
+
+            // printf("face kps %ld %dx%d\n", j, landmarks[j][0], landmarks[j][1]);
+        }
+
+        // this->drawPred(confidences[idx], box.x, box.y,
+        // 	box.x + box.width, box.y + box.height, frame, landmarks[idx]);
+    }
+    // cv::imwrite("out_runtime.jpg", frame);
+    // session_options.release();
+    // session_.release();
+    return 0;
+}
+
+int main()
+{
+    return main_onnxruntime();
+}
