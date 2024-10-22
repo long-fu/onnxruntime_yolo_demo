@@ -12,7 +12,7 @@ link_directories(
     /usr/local/lib
 )
 
-add_executable(main main.cpp src/inference.cpp)
+add_executable(main main.cpp src/inference.cpp src/detection.cpp)
 set(OpenCV_LIBRARIES opencv_imgcodecs opencv_core opencv_imgproc opencv_video opencv_videoio opencv_highgui opencv_dnn)
 
 target_link_libraries(

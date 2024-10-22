@@ -4,6 +4,7 @@
 #include <fstream>
 #include <vector>
 #include <array>
+#include "detection.hpp"
 
 // void generate_bboxes_kps(const YOLO5FaceScaleParams &scale_params,
 //                                     std::vector<types::BoxfWithLandmarks> &bbox_kps_collection,
@@ -304,123 +305,190 @@ char *YOLO::TensorProcess(cv::Mat &iImg, N &blob, std::vector<int64_t> &inputNod
     clock_t starttime_3 = clock();
 #endif // benchmark
 
-    Ort::TypeInfo typeInfo = outputTensor.front().GetTypeInfo();
-    auto tensor_info = typeInfo.GetTensorTypeAndShapeInfo();
-    std::vector<int64_t> outputNodeDims = tensor_info.GetShape();
-    auto output = outputTensor.front().GetTensorMutableData<typename std::remove_pointer<N>::type>();
+    // if (0) // one out
+#ifdef benchmark
+    {
+        Ort::TypeInfo typeInfo = outputTensor.front().GetTypeInfo();
+        auto tensor_info = typeInfo.GetTensorTypeAndShapeInfo();
+        std::vector<int64_t> outputNodeDims = tensor_info.GetShape();
+        auto output = outputTensor.front().GetTensorMutableData<typename std::remove_pointer<N>::type>();
 
-    // delete[] blob;
+        // delete[] blob;
 
-    int signalResultNum = outputNodeDims[1]; // 25200
-    int strideNum = outputNodeDims[2];       // 16
+        int signalResultNum = outputNodeDims[1]; // 25200
+        int strideNum = outputNodeDims[2];       // 16
 
-    printf("out sharep %dx%d\n", signalResultNum, strideNum);
+        printf("out sharep %dx%d\n", signalResultNum, strideNum);
 
-    // cv::Mat rawData = cv::Mat(signalResultNum, strideNum, CV_32F, output);
-    // rawData = rawData.t();
+        // cv::Mat rawData = cv::Mat(signalResultNum, strideNum, CV_32F, output);
+        // rawData = rawData.t();
 
-    float *out_data = (float *)output;
+        float *out_data = (float *)output;
 
-    //--------------------------------------------------------------
+        //--------------------------------------------------------------
 
-    float x_factor = iImg.cols / static_cast<float>(640);
-    float y_factor = iImg.rows / static_cast<float>(640);
+        float x_factor = iImg.cols / static_cast<float>(640);
+        float y_factor = iImg.rows / static_cast<float>(640);
 
-    std::vector<float> confidences;
-    std::vector<cv::Rect> boxes;
-    // cv::Point2f landmarks[5];
-    std::vector<std::vector<cv::Point2f>> landmarks;
+        std::vector<float> confidences;
+        std::vector<cv::Rect> boxes;
+        // cv::Point2f landmarks[5];
+        std::vector<std::vector<cv::Point2f>> landmarks;
 
-    // int row_index = 0;
-    for (size_t i = 0; i < signalResultNum; i++)
+        // int row_index = 0;
+        for (size_t i = 0; i < signalResultNum; i++)
+        {
+
+            // printf("index %ld \n", i);
+            float *pdata = (float *)out_data + i * strideNum;
+
+            float box_score = pdata[4];
+
+            float face_score = pdata[15];
+
+            if (box_score > 0.25)
+            {
+                confidences.push_back(box_score);
+
+                float cx = pdata[0];
+                float cy = pdata[1];
+                float ow = pdata[2];
+                float oh = pdata[3];
+                int x = static_cast<int>((cx - 0.5 * ow) * resizeScales);
+                int y = static_cast<int>((cy - 0.5 * oh) * resizeScales);
+                int width = static_cast<int>(ow * resizeScales);
+                int height = static_cast<int>(oh * resizeScales);
+                cv::Rect box;
+                box.x = x;
+                box.y = y;
+                box.width = width;
+                box.height = height;
+
+                boxes.push_back(box);
+            }
+            else
+            {
+                continue;
+            }
+
+            // std::vector<float> landmark(10);
+            // cv::Point2f landmark[5];
+            std::vector<cv::Point2f> landmark;
+            for (int k = 5; k < 15; k += 2)
+            {
+                const int ind = k - 5;
+                float x = pdata[k] * resizeScales;
+                float y = pdata[k + 1] * resizeScales;
+                landmark.push_back({x, y});
+                // landmark[ind] = cv::Point2f(x,y);
+                // landmarks[]
+                // landmark[ind] = (pdata[k]) * x_factor;
+                // landmark[ind + 1] = (pdata[k + 1]) * y_factor;
+            }
+
+            landmarks.push_back(landmark);
+        }
+
+        // printf("face0: %ld\n", confidences.size());
+
+        std::vector<int> indices;
+
+        cv::dnn::NMSBoxes(boxes, confidences, 0.25, 0.45, indices);
+        // std::cout << "amount of NMS indices: " << indices.size() << std::endl;
+
+        printf("face1: %ld %ld\n", indices.size(), landmarks[indices[0]].size());
+
+        for (size_t i = 0; i < indices.size(); ++i)
+        {
+
+            int index = indices[i];
+            cv::Rect box = boxes[index];
+            DL_RESULT item;
+
+            item.classId = 0;
+            item.confidence = confidences[index];
+
+            printf("probix %f\n", item.confidence);
+
+            item.box.x = box.x;
+            item.box.y = box.y;
+            item.box.width = box.width;
+            item.box.height = box.height;
+
+            for (size_t j = 0; j < landmarks[index].size(); j++)
+            {
+                printf("point %ld: %fx%f\n", j, landmarks[index][j].x, landmarks[index][j].y);
+                item.keyPoints.push_back(landmarks[index][j]);
+            }
+
+            oResult.push_back(item);
+        }
+    }
+#else // 3 out
     {
 
-        // printf("index %ld \n", i);
-        float *pdata = (float *)out_data + i * strideNum;
+        std::vector<detection::Object> proposals;
+        std::vector<detection::Object> objects;
 
-        float box_score = pdata[4];
+        std::vector<int> stride = {8, 16, 32};
+        int anchor_group;
+        std::vector<float> anchor = {10, 13, 16, 30, 33, 23,
+                                     30, 61, 62, 45, 59, 119,
+                                     116, 90, 156, 198, 373, 326};
 
-        float face_score = pdata[15];
+        float prob_threshold_u_sigmoid = -1.0f * (float)std::log((1.0f / 0.25) - 1.0f);
 
-        if (box_score > 0.25)
+        for (size_t i = 0; i < 3; i++)
         {
-            confidences.push_back(box_score);
+            Ort::TypeInfo typeInfo = outputTensor[i].GetTypeInfo();
+            auto tensor_info = typeInfo.GetTensorTypeAndShapeInfo();
+            std::vector<int64_t> outputNodeDims = tensor_info.GetShape();
+            auto output = outputTensor[i].GetTensorMutableData<typename std::remove_pointer<N>::type>();
 
-            float cx = pdata[0];
-            float cy = pdata[1];
-            float ow = pdata[2];
-            float oh = pdata[3];
-            int x = static_cast<int>((cx - 0.5 * ow) * resizeScales);
-            int y = static_cast<int>((cy - 0.5 * oh) * resizeScales);
-            int width = static_cast<int>(ow * resizeScales);
-            int height = static_cast<int>(oh * resizeScales);
-            cv::Rect box;
-            box.x = x;
-            box.y = y;
-            box.width = width;
-            box.height = height;
+            printf("out shape: (");
+            for (size_t i = 0; i < outputNodeDims.size(); i++)
+            {
+                printf("%ldx", outputNodeDims[i]);
+            }
+            printf(")\n");
 
-            boxes.push_back(box);
-        }
-        else
-        {
-            continue;
-        }
-
-        // std::vector<float> landmark(10);
-        // cv::Point2f landmark[5];
-        std::vector<cv::Point2f> landmark;
-        for (int k = 5; k < 15; k += 2)
-        {
-            const int ind = k - 5;
-            float x = pdata[k] * resizeScales;
-            float y = pdata[k + 1] * resizeScales;
-            landmark.push_back({x,y});
-            // landmark[ind] = cv::Point2f(x,y);
-            // landmarks[]
-            // landmark[ind] = (pdata[k]) * x_factor;
-            // landmark[ind + 1] = (pdata[k + 1]) * y_factor;
-        }
-        
-
-        landmarks.push_back(landmark);
-    }
-
-    // printf("face0: %ld\n", confidences.size());
-
-    std::vector<int> indices;
-
-    cv::dnn::NMSBoxes(boxes, confidences, 0.25, 0.45, indices);
-    // std::cout << "amount of NMS indices: " << indices.size() << std::endl;
-
-    printf("face1: %ld %ld\n", indices.size(), landmarks[indices[0]].size());
-
-    for (size_t i = 0; i < indices.size(); ++i)
-    {
-
-        int index = indices[i];
-        cv::Rect box = boxes[index];
-        DL_RESULT item;
-
-        item.classId = 0;
-        item.confidence = confidences[index];
-
-        printf("probix %f\n", item.confidence);
-
-        item.box.x = box.x;
-        item.box.y = box.y;
-        item.box.width = box.width;
-        item.box.height = box.height;
-
-        for (size_t j = 0; j < landmarks[index].size(); j ++)
-        {
-            printf("point %ld: %fx%f\n", j, landmarks[index][j].x,landmarks[index][j].y );
-            item.keyPoints.push_back(landmarks[index][j]);
+            anchor_group = i + 1;
+            float *out_data = (float *)output;  
+            // {8, 16, 32};
+            detection::generate_proposals_yolov5_face(stride[i], anchor_group,
+                                                      out_data,
+                                                      0.25,
+                                                      proposals,
+                                                      640,
+                                                      640,
+                                                      anchor.data(),
+                                                      3,
+                                                      prob_threshold_u_sigmoid);
         }
 
-        oResult.push_back(item);
-    }
+        detection::get_out_bbox(proposals, objects, 0.45,
+                                640, 640,
+                                iImg.rows, iImg.cols);
 
+        for (size_t i = 0; i < objects.size(); i++)
+        {
+            
+            auto objc = objects[i];
+            printf("obx：%f---------------------------\n", objc.prob);
+            DL_RESULT item;
+            item.box = objc.rect;
+            item.confidence = objc.prob;
+            // item.keyPoints
+            for (size_t j = 0; j < 5; j++)
+            {
+                auto lk = objc.landmark[i];
+                printf("landmark: %fx%f\n", lk.x, lk.y);
+                item.keyPoints.push_back(lk);
+            }
+            oResult.push_back(item);
+        }
+        }
+#endif
     return RET_OK;
 }
 

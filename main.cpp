@@ -10,7 +10,8 @@ int main(){
     DL_INIT_PARAM params;
     params.rectConfidenceThreshold = 0.1;
     params.iouThreshold = 0.5;
-    params.modelPath = "/home/haoshuai/code/onnx_runtime_deo/ALL_facedet.onnx";
+    // params.modelPath = "/home/haoshuai/code/onnx_runtime_deo/ALL_facedet.onnx";
+    params.modelPath = "/home/haoshuai/code/onnx_runtime_deo/ALL_facedet_cut.onnx";
     params.imgSize = { 640, 640 };
     params.cudaEnable = false;
     yoloDetector->CreateSession(params);
